@@ -4,6 +4,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .config import SaaSConfig
 
@@ -12,18 +14,25 @@ class ObjectStore:
     def __init__(self, cfg: SaaSConfig):
         self.bucket = cfg.r2_bucket
         self.client = boto3.client("s3", endpoint_url=cfg.r2_endpoint,
-            aws_access_key_id=cfg.r2_access_key, aws_secret_access_key=cfg.r2_secret_key, region_name="auto")
+            aws_access_key_id=cfg.r2_access_key, aws_secret_access_key=cfg.r2_secret_key, region_name="auto",
+            config=Config(connect_timeout=3, read_timeout=10, retries={"max_attempts": 2, "mode": "standard"}))
+
+    def health(self) -> bool:
+        try:
+            self.client.head_bucket(Bucket=self.bucket)
+            return True
+        except (BotoCoreError, ClientError):
+            return False
 
     def put_bytes(self, key: str, data: bytes, content_type: str) -> None:
-        self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type,
-                               ServerSideEncryption="AES256")
+        self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
 
     def download(self, key: str, target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         self.client.download_file(self.bucket, key, str(target))
 
     def upload(self, key: str, source: Path, content_type: str="application/octet-stream") -> None:
-        self.client.upload_file(str(source), self.bucket, key, ExtraArgs={"ContentType": content_type, "ServerSideEncryption":"AES256"})
+        self.client.upload_file(str(source), self.bucket, key, ExtraArgs={"ContentType": content_type})
 
     def signed_download(self, key: str, expires: int=300) -> str:
         return self.client.generate_presigned_url("get_object", Params={"Bucket":self.bucket,"Key":key}, ExpiresIn=expires)

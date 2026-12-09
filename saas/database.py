@@ -1,60 +1,26 @@
 from __future__ import annotations
 
 import json
+import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any, Iterator
 
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 
-MIGRATION = """
-CREATE TABLE IF NOT EXISTS saas_users (
-  id BIGSERIAL PRIMARY KEY, firebase_uid TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
-  display_name TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user', status TEXT NOT NULL DEFAULT 'active',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), last_login_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS saas_subscriptions (
-  user_id BIGINT PRIMARY KEY REFERENCES saas_users(id) ON DELETE CASCADE,
-  plan TEXT NOT NULL DEFAULT 'free', status TEXT NOT NULL DEFAULT 'active',
-  paymongo_customer_id TEXT, paymongo_subscription_id TEXT, current_period_end TIMESTAMPTZ,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS saas_jobs (
-  id UUID PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES saas_users(id) ON DELETE CASCADE,
-  tool TEXT NOT NULL CHECK (tool IN ('module','cblm')), filename TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued', stage TEXT NOT NULL DEFAULT 'upload', progress INTEGER NOT NULL DEFAULT 0,
-  message TEXT NOT NULL DEFAULT '', input_key TEXT NOT NULL, output_key TEXT, error TEXT,
-  payload JSONB NOT NULL DEFAULT '{}'::jsonb, cancel_requested BOOLEAN NOT NULL DEFAULT false,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ
-);
-CREATE INDEX IF NOT EXISTS saas_jobs_user_created ON saas_jobs(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS saas_jobs_claim ON saas_jobs(status, created_at) WHERE status='queued';
-CREATE TABLE IF NOT EXISTS saas_job_events (
-  id BIGSERIAL PRIMARY KEY, job_id UUID NOT NULL REFERENCES saas_jobs(id) ON DELETE CASCADE,
-  level TEXT NOT NULL DEFAULT 'info', stage TEXT NOT NULL, message TEXT NOT NULL,
-  detail JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS saas_events_job_id ON saas_job_events(job_id, id);
-CREATE TABLE IF NOT EXISTS saas_webhook_events (
-  provider TEXT NOT NULL, external_id TEXT NOT NULL, received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  payload JSONB NOT NULL, PRIMARY KEY(provider, external_id)
-);
-"""
-
-
 class SaaSDatabase:
     def __init__(self, url: str):
-        self.pool = ConnectionPool(url, min_size=1, max_size=12, kwargs={"row_factory": dict_row})
+        self.pool = ConnectionPool(
+            url, min_size=1, max_size=6,
+            kwargs={"row_factory": dict_row, "options": "-c search_path=tesda_tools"},
+        )
 
     @contextmanager
     def connection(self) -> Iterator[Any]:
         with self.pool.connection() as conn:
             yield conn
-
-    def migrate(self) -> None:
-        with self.connection() as conn:
-            conn.execute(MIGRATION)
 
     def user_for_token(self, uid: str, email: str, name: str, admin_email: str) -> dict:
         role = "admin" if email.lower() == admin_email else "user"
@@ -62,10 +28,36 @@ class SaaSDatabase:
             user = conn.execute("""
               INSERT INTO saas_users(firebase_uid,email,display_name,role) VALUES(%s,%s,%s,%s)
               ON CONFLICT(firebase_uid) DO UPDATE SET email=excluded.email, display_name=excluded.display_name,
-                last_login_at=now() RETURNING *
+                role=excluded.role,last_login_at=now() RETURNING *
             """, (uid, email.lower(), name or "", role)).fetchone()
             conn.execute("INSERT INTO saas_subscriptions(user_id) VALUES(%s) ON CONFLICT DO NOTHING", (user["id"],))
             return user
+
+    def create_session(self, user_id: int, session_id: uuid.UUID, expires_at: datetime) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO saas_sessions(session_id,user_id,expires_at) VALUES(%s,%s,%s)",
+                (session_id, user_id, expires_at),
+            )
+            conn.execute("DELETE FROM saas_sessions WHERE expires_at < now() OR revoked_at < now() - interval '30 days'")
+
+    def session_user(self, session_id: uuid.UUID, user_id: int) -> dict | None:
+        with self.connection() as conn:
+            return conn.execute(
+                "SELECT u.id,u.firebase_uid,u.email,u.display_name,u.role FROM saas_sessions s "
+                "JOIN saas_users u ON u.id=s.user_id "
+                "WHERE s.session_id=%s AND s.user_id=%s AND s.revoked_at IS NULL "
+                "AND s.expires_at>now() AND u.status='active'",
+                (session_id, user_id),
+            ).fetchone()
+
+    def revoke_session(self, session_id: uuid.UUID, user_id: int) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE saas_sessions SET revoked_at=now() "
+                "WHERE session_id=%s AND user_id=%s AND revoked_at IS NULL",
+                (session_id, user_id),
+            )
 
     def jobs(self, user_id: int) -> list[dict]:
         with self.connection() as conn:
@@ -105,17 +97,31 @@ class SaaSDatabase:
     def resume(self, job_id: str, user_id: int, mode: str = "saved") -> bool:
         if mode not in {"saved", "fresh"}:
             return False
-        message = "Queued to resume from the saved checkpoint" if mode == "saved" else "Queued to regenerate everything from the approved plan"
         with self.connection() as conn:
+            existing = conn.execute(
+                "SELECT payload FROM saas_jobs WHERE id=%s AND user_id=%s "
+                "AND status IN ('paused','failed','cancelled') AND stage='generation'",
+                (job_id, user_id),
+            ).fetchone()
+            if not existing:
+                return False
+            has_checkpoint = bool((existing.get("payload") or {}).get("checkpoint_available"))
+            effective_mode = mode if mode == "fresh" or has_checkpoint else "fresh"
+            if effective_mode == "fresh" and mode == "saved":
+                message = "Queued to restart generation from the approved plan"
+            elif effective_mode == "saved":
+                message = "Queued to resume from the saved checkpoint"
+            else:
+                message = "Queued to regenerate everything from the approved plan"
             row = conn.execute("""UPDATE saas_jobs SET status='queued',cancel_requested=false,message=%s,error=NULL,finished_at=NULL,
               payload=jsonb_set(COALESCE(payload,'{}'::jsonb),'{generation_mode}',to_jsonb(%s::text),true),updated_at=now()
-              WHERE id=%s AND user_id=%s AND status IN ('paused','failed','cancelled') AND stage='generation' RETURNING id""",(message,mode,job_id,user_id)).fetchone()
+              WHERE id=%s AND user_id=%s AND status IN ('paused','failed','cancelled') AND stage='generation' RETURNING id""",(message,effective_mode,job_id,user_id)).fetchone()
             if row:
                 # A fresh regeneration starts a new activity timeline. Remove the
                 # prior LLM request/response/diagnostic events and detailed stage
                 # snapshots; keep upload, planning, and generation history so the
                 # job remains auditable.
-                if mode == "fresh":
+                if effective_mode == "fresh":
                     conn.execute(
                         "DELETE FROM saas_job_events "
                         "WHERE job_id=%s AND (stage IN ('llm', 'llm_progress', 'stage') "
@@ -123,7 +129,7 @@ class SaaSDatabase:
                         (job_id,),
                     )
                 conn.execute("INSERT INTO saas_job_events(job_id,stage,message,detail) VALUES(%s,'generation',%s,%s)",
-                             (job_id, message, json.dumps({"mode": mode})))
+                             (job_id, message, json.dumps({"mode": effective_mode})))
             return bool(row)
 
     def return_to_plan(self, job_id: str, user_id: int) -> bool:
@@ -132,12 +138,49 @@ class SaaSDatabase:
               message='Returned to planning',error=NULL,updated_at=now() WHERE id=%s AND user_id=%s AND status NOT IN ('success','finished') RETURNING id""",(job_id,user_id)).fetchone())
 
     def claim(self) -> dict | None:
+        lease_token = uuid.uuid4()
         with self.connection() as conn:
             return conn.execute("""
-              UPDATE saas_jobs SET status='running',message=CASE WHEN stage='generation' THEN 'Generating documents' ELSE 'Reading syllabus' END,updated_at=now()
-              WHERE id=(SELECT id FROM saas_jobs WHERE status='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+              UPDATE saas_jobs SET status='running',worker_lease_token=%s,
+                lease_expires_at=now()+interval '90 seconds',heartbeat_at=now(),
+                message=CASE WHEN stage='generation' THEN 'Generating documents' ELSE 'Reading syllabus' END,updated_at=now()
+              WHERE id=(SELECT id FROM saas_jobs
+                WHERE status='queued'
+                ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
               RETURNING *
-            """).fetchone()
+            """, (lease_token,)).fetchone()
+
+    def recover_expired_jobs(self) -> None:
+        with self.connection() as conn:
+            conn.execute("""
+              UPDATE saas_jobs SET status='queued',worker_lease_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL,
+                message='Worker restarted; retrying the saved syllabus',updated_at=now()
+              WHERE status='running' AND (lease_expires_at IS NULL OR lease_expires_at<now()) AND stage<>'generation'
+            """)
+            conn.execute("""
+              UPDATE saas_jobs SET status='failed',worker_lease_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL,
+                message='Worker restarted during generation; choose how to continue',
+                error='Generation was interrupted by worker replacement',finished_at=now(),updated_at=now(),
+                payload=jsonb_set(COALESCE(payload,'{}'::jsonb),'{checkpoint_available}','false'::jsonb,true)
+              WHERE status='running' AND (lease_expires_at IS NULL OR lease_expires_at<now()) AND stage='generation'
+            """)
+
+    def heartbeat_job(self, job_id: str, lease_token: uuid.UUID) -> bool:
+        with self.connection() as conn:
+            row = conn.execute(
+                "UPDATE saas_jobs SET heartbeat_at=now(),lease_expires_at=now()+interval '90 seconds',updated_at=now() "
+                "WHERE id=%s AND status='running' AND worker_lease_token=%s RETURNING id",
+                (job_id, lease_token),
+            ).fetchone()
+            return bool(row)
+
+    def release_job(self, job_id: str, lease_token: uuid.UUID) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                "UPDATE saas_jobs SET worker_lease_token=NULL,lease_expires_at=NULL,heartbeat_at=NULL "
+                "WHERE id=%s AND worker_lease_token=%s",
+                (job_id, lease_token),
+            )
 
     def approve(self, job_id: str, user_id: int, payload: dict) -> bool:
         with self.connection() as conn:
@@ -157,18 +200,29 @@ class SaaSDatabase:
                 conn.execute("INSERT INTO saas_job_events(job_id,stage,message) VALUES(%s,'review','Planning changes saved')", (job_id,))
             return bool(row)
 
-    def update(self, job_id: str, **values: Any) -> None:
+    def update(self, job_id: str, lease_token: uuid.UUID | None = None, **values: Any) -> bool:
         allowed = {"status","stage","progress","message","output_key","error","payload","finished_at"}
         clean = {k: v for k,v in values.items() if k in allowed}
-        if not clean: return
+        if not clean: return False
         parts, args = [], []
         for key, value in clean.items():
             parts.append(f"{key}=%s"); args.append(json.dumps(value) if key == "payload" else value)
         args.append(job_id)
+        where = "id=%s"
+        if lease_token is not None:
+            where += " AND worker_lease_token=%s AND status='running'"
+            args.append(lease_token)
         with self.connection() as conn:
-            conn.execute(f"UPDATE saas_jobs SET {','.join(parts)},updated_at=now() WHERE id=%s", args)
+            row = conn.execute(f"UPDATE saas_jobs SET {','.join(parts)},updated_at=now() WHERE {where} RETURNING id", args).fetchone()
+            return bool(row)
 
-    def event(self, job_id: str, stage: str, message: str, level: str="info", detail: dict | None=None) -> None:
+    def event(self, job_id: str, stage: str, message: str, level: str="info", detail: dict | None=None,
+              lease_token: uuid.UUID | None=None) -> None:
         with self.connection() as conn:
+            if lease_token is not None and not conn.execute(
+                "SELECT 1 FROM saas_jobs WHERE id=%s AND worker_lease_token=%s",
+                (job_id, lease_token),
+            ).fetchone():
+                return
             conn.execute("INSERT INTO saas_job_events(job_id,level,stage,message,detail) VALUES(%s,%s,%s,%s,%s)",
                          (job_id, level, stage, message, json.dumps(detail or {})))

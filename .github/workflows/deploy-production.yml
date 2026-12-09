@@ -1,0 +1,45 @@
+name: TESDA Tools production release
+run-name: TESDA Tools ${{ inputs.confirmation }} · ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Choose the exact phrase for the authorized production operation
+        required: true
+        type: choice
+        options:
+          - CANCEL
+          - DEPLOY TESDA ACADEMIC TOOLS
+          - VERIFY TESDA ACADEMIC TOOLS
+          - ROLLBACK TESDA ACADEMIC TOOLS
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: tesda-tools-production
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'RomanYsrael-cmd/n8n_tesda_tools' &&
+      github.actor == 'RomanYsrael-cmd' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.confirmation != 'CANCEL'
+    uses: RomanYsrael-cmd/roman-infrastructure/.github/workflows/deploy-application.yml@e386312fdccd56670c029a6ff3066e6d03c932dd
+    with:
+      app_id: tesda-tools
+      operation: ${{ inputs.confirmation == 'DEPLOY TESDA ACADEMIC TOOLS' && 'deploy-stack' || inputs.confirmation == 'ROLLBACK TESDA ACADEMIC TOOLS' && 'rollback-stack' || 'verify-stack' }}
+      confirmation: ${{ inputs.confirmation }}
+      platform_ref: e386312fdccd56670c029a6ff3066e6d03c932dd
+      release_mode: manual
+    secrets:
+      ROMAN_PLATFORM_SSH_PRIVATE_KEY: ${{ secrets.ROMAN_PLATFORM_SSH_PRIVATE_KEY }}
+      ROMAN_PLATFORM_SSH_KNOWN_HOSTS: ${{ secrets.ROMAN_PLATFORM_SSH_KNOWN_HOSTS }}

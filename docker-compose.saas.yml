@@ -1,42 +1,56 @@
-name: tesda-saas
+name: tesda-tools-dev
 
 x-saas: &saas
-  image: ${TESDA_IMAGE:-ghcr.io/roman/n8n-tesda-tools:latest}
+  image: ${TESDA_IMAGE:-tesda-tools:local}
   build:
     context: .
     dockerfile: launcher/Dockerfile
   restart: unless-stopped
   environment:
     TESDA_DEPLOYMENT_MODE: saas
-    TESDA_SAAS_CONFIG: /run/secrets/saas.json
-    GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase.json
-    MODULE_BUILDER_DATA_ROOT: /var/lib/tesda/runtime
+    TESDA_BIND_ADDRESS: 0.0.0.0
+    TESDA_PORT: "8080"
+    MODULE_BUILDER_DATA_ROOT: /tmp/tesda/runtime
     MODULE_BUILDER_USE_N8N: "false"
-  volumes:
-    - ${TESDA_SAAS_CONFIG_PATH:-./.secrets/saas.json}:/run/secrets/saas.json:ro
-    - ${TESDA_FIREBASE_CREDENTIALS_PATH:-./.secrets/firebase.json}:/run/secrets/firebase.json:ro
-  networks: [tesda-saas]
+  networks: [tesda-tools]
 
 services:
   web:
     <<: *saas
-    container_name: tesda-saas-web
-    command: ["uvicorn","launcher.main:app","--host","0.0.0.0","--port","8080","--proxy-headers","--forwarded-allow-ips=127.0.0.1"]
+    environment:
+      TESDA_DEPLOYMENT_MODE: saas
+      TESDA_RUNTIME_COMPONENT: web
+      TESDA_SAAS_CONFIG: /run/secrets/web.json
+      TESDA_BIND_ADDRESS: 0.0.0.0
+      TESDA_PORT: "8080"
+      MODULE_BUILDER_DATA_ROOT: /tmp/tesda/runtime
+      MODULE_BUILDER_USE_N8N: "false"
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/firebase-service-account.json
     ports: ["127.0.0.1:${TESDA_SAAS_PORT:-7080}:8080"]
-    healthcheck:
-      test: ["CMD","curl","-fsS","http://localhost:8080/health/saas"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 30s
+    volumes:
+      - ${TESDA_WEB_CONFIG_PATH:-./.secrets/web.json}:/run/secrets/web.json:ro
+      - ${TESDA_FIREBASE_CREDENTIALS_PATH:-./.secrets/firebase-service-account.json}:/run/secrets/firebase-service-account.json:ro
+
   worker:
     <<: *saas
-    container_name: tesda-saas-worker
-    command: ["python","-m","saas.worker"]
-    stop_grace_period: 45s
-    healthcheck:
-      disable: true
+    environment:
+      TESDA_DEPLOYMENT_MODE: saas
+      TESDA_RUNTIME_COMPONENT: worker
+      TESDA_SAAS_CONFIG: /run/secrets/worker.json
+      TESDA_BIND_ADDRESS: 0.0.0.0
+      TESDA_PORT: "8080"
+      TESDA_CHECKPOINT_ROOT: /var/lib/tesda/checkpoints
+      MODULE_BUILDER_DATA_ROOT: /tmp/tesda/runtime
+      MODULE_BUILDER_USE_N8N: "false"
+    volumes:
+      - ${TESDA_WORKER_CONFIG_PATH:-./.secrets/worker.json}:/run/secrets/worker.json:ro
+      - tesda-checkpoints:/var/lib/tesda/checkpoints
+    stop_grace_period: 90s
 
 networks:
-  tesda-saas:
-    name: tesda-saas
+  tesda-tools:
+    name: tesda-tools-dev
+    driver: bridge
+
+volumes:
+  tesda-checkpoints:

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+import hmac
+import io
 import json
 import re
 import uuid
+import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -22,20 +27,44 @@ ROOT = Path(__file__).resolve().parent
 
 
 def install_saas(app: FastAPI) -> None:
-    cfg = load_config(); db = SaaSDatabase(cfg.database_url); db.migrate()
+    cfg = load_config(); db = SaaSDatabase(cfg.database_url)
+    response_counts: Counter[tuple[str, int]] = Counter()
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["tools.romanlms.com", "localhost", "127.0.0.1"])
 
     @app.middleware("http")
     async def production_headers(request: Request, call_next):
-        response = await call_next(request)
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path != "/webhooks/paymongo":
+            origin = request.headers.get("origin", "")
+            if not origin:
+                referer = request.headers.get("referer", "")
+                origin = f"{urlsplit(referer).scheme}://{urlsplit(referer).netloc}" if referer else ""
+            if origin.rstrip("/") != cfg.public_url:
+                response = JSONResponse({"detail": "Cross-site request rejected"}, status_code=403)
+                return response
+        content_length = request.headers.get("content-length")
+        if request.method == "POST" and request.url.path == "/app/jobs" and content_length:
+            try:
+                too_large = int(content_length) > 27 * 1024 * 1024
+            except ValueError:
+                too_large = True
+            if too_large:
+                return JSONResponse({"detail": "Syllabus must be 25 MB or smaller"}, status_code=413)
+        try:
+            response = await call_next(request)
+        except Exception:
+            if request.url.path != "/internal/metrics":
+                response_counts[(request.method, 500)] += 1
+            raise
+        if request.url.path != "/internal/metrics":
+            response_counts[(request.method, response.status_code)] += 1
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self' https://www.gstatic.com; style-src 'self' 'unsafe-inline'; "
-            "connect-src 'self' https://*.googleapis.com https://identitytoolkit.googleapis.com; "
+            "connect-src 'self' https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; "
             "img-src 'self' data:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
         return response
@@ -60,8 +89,11 @@ def install_saas(app: FastAPI) -> None:
         return response
 
     @router.post("/auth/logout")
-    def logout():
-        response = RedirectResponse("/login", 303); response.delete_cookie(auth_service.COOKIE, path="/"); return response
+    def logout(request: Request):
+        auth_service.logout(request)
+        response = RedirectResponse("/login", 303)
+        response.delete_cookie(auth_service.COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+        return response
 
     @router.get("/app", response_class=HTMLResponse)
     def dashboard(request: Request):
@@ -73,14 +105,41 @@ def install_saas(app: FastAPI) -> None:
     async def upload(request: Request, tool: str=Form(...), syllabus: UploadFile=File(...)):
         user = auth_service.current(request)
         if tool not in {"module","cblm"}: raise HTTPException(400, "Choose a supported builder")
-        filename = re.sub(r"[^A-Za-z0-9._ -]", "_", syllabus.filename or "syllabus.docx").strip()
-        data = await syllabus.read()
-        if not filename.lower().endswith(".docx") or not data.startswith(b"PK"):
+        filename = re.sub(r"[^A-Za-z0-9._ -]", "_", Path(syllabus.filename or "syllabus.docx").name).strip()
+        limit = 25 * 1024 * 1024
+        data = bytearray()
+        while len(data) <= limit:
+            chunk = await syllabus.read(min(1024 * 1024, limit + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if len(data) > limit:
+            raise HTTPException(413, "Syllabus must be 25 MB or smaller")
+        if not filename.lower().endswith(".docx") or not bytes(data[:4]).startswith(b"PK"):
             raise HTTPException(400, "Upload a valid DOCX syllabus")
-        if len(data) > 25 * 1024 * 1024: raise HTTPException(413, "Syllabus must be 25 MB or smaller")
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as package:
+                entries = package.infolist()
+                names = {entry.filename for entry in entries}
+                if ("[Content_Types].xml" not in names or "word/document.xml" not in names
+                        or len(entries) > 2000 or any(entry.flag_bits & 0x1 for entry in entries)
+                        or any(entry.file_size > 50 * 1024 * 1024 for entry in entries)
+                        or sum(entry.file_size for entry in entries) > 150 * 1024 * 1024
+                        or any(entry.compress_size and entry.file_size / entry.compress_size > 100 for entry in entries)
+                        or any(name.lower().endswith("vbaproject.bin") for name in names)):
+                    raise ValueError("invalid DOCX structure")
+                if package.testzip() is not None:
+                    raise ValueError("invalid DOCX member")
+        except (zipfile.BadZipFile, OSError, ValueError) as exc:
+            raise HTTPException(400, "Upload a valid DOCX syllabus") from exc
         job_id = str(uuid.uuid4()); key = f"users/{user.id}/jobs/{job_id}/input/{filename}"
-        await asyncio.to_thread(store.put_bytes, key, data, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-        db.create_job(job_id, user.id, tool, filename, key)
+        await asyncio.to_thread(store.put_bytes, key, bytes(data), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        try:
+            db.create_job(job_id, user.id, tool, filename, key)
+        except Exception:
+            try: await asyncio.to_thread(store.delete_prefix, f"users/{user.id}/jobs/{job_id}/")
+            except Exception: pass
+            raise
         return RedirectResponse(f"/app/jobs/{job_id}", 303)
 
     @router.get("/app/jobs/{job_id}", response_class=HTMLResponse)
@@ -230,7 +289,49 @@ def install_saas(app: FastAPI) -> None:
 
     @router.get("/health/saas")
     def health():
-        with db.connection() as conn: conn.execute("SELECT 1")
-        return {"status":"ok","mode":"saas","database":"ok","public_url":cfg.public_url}
+        try:
+            with db.connection() as conn:
+                conn.execute("SELECT 1 FROM saas_jobs LIMIT 0")
+            database_ok = True
+        except Exception:
+            database_ok = False
+        storage_ok = store.health()
+        return JSONResponse(
+            {"status": "ok" if database_ok and storage_ok else "unavailable", "mode": "saas"},
+            status_code=200 if database_ok and storage_ok else 503,
+        )
+
+    @router.get("/internal/metrics", response_class=PlainTextResponse)
+    def metrics(request: Request):
+        supplied = request.headers.get("x-tesda-metrics-token", "")
+        if not cfg.metrics_token or not hmac.compare_digest(supplied, cfg.metrics_token):
+            raise HTTPException(404, "Not found")
+        with db.connection() as conn:
+            jobs = conn.execute("""
+              SELECT count(*) FILTER (WHERE status='queued') AS queued,
+                     count(*) FILTER (WHERE status='running') AS running,
+                     count(*) FILTER (WHERE status='failed') AS failed,
+                     count(*) FILTER (WHERE status='failed' AND finished_at>now()-interval '10 minutes') AS failed_recent
+              FROM saas_jobs
+            """).fetchone()
+        lines = [
+            "# HELP tesda_tools_database_up Whether the application database is reachable.",
+            "# TYPE tesda_tools_database_up gauge",
+            "tesda_tools_database_up 1",
+            "# TYPE tesda_tools_r2_up gauge",
+            f"tesda_tools_r2_up {int(store.health())}",
+            "# TYPE tesda_tools_jobs_queued gauge",
+            f"tesda_tools_jobs_queued {jobs['queued']}",
+            "# TYPE tesda_tools_jobs_running gauge",
+            f"tesda_tools_jobs_running {jobs['running']}",
+            "# TYPE tesda_tools_jobs_failed gauge",
+            f"tesda_tools_jobs_failed {jobs['failed']}",
+            "# TYPE tesda_tools_job_failures_recent gauge",
+            f"tesda_tools_job_failures_recent {jobs['failed_recent']}",
+            "# TYPE tesda_tools_http_responses_total counter",
+        ]
+        for (method, status), count in sorted(response_counts.items()):
+            lines.append(f'tesda_tools_http_responses_total{{method="{method}",status="{status}"}} {count}')
+        return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
     app.include_router(router)

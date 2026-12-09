@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 import firebase_admin
 from firebase_admin import auth, credentials
@@ -22,6 +24,7 @@ class Identity:
 
 class AuthService:
     COOKIE = "tesda_session"
+    SESSION_TTL = timedelta(days=7)
 
     def __init__(self, cfg: SaaSConfig, db: SaaSDatabase):
         self.cfg, self.db = cfg, db
@@ -38,8 +41,12 @@ class AuthService:
         if not email or not claims.get("email_verified", False):
             raise HTTPException(403, "Verify your email address before continuing")
         user = self.db.user_for_token(claims["uid"], email, claims.get("name", ""), self.cfg.admin_email)
-        return self.signer.dumps({"uid": claims["uid"], "id": user["id"], "email": email,
-                                  "name": user["display_name"], "role": user["role"]})
+        if user["status"] != "active":
+            raise HTTPException(403, "This account is not active")
+        session_id = uuid4()
+        self.db.create_session(user["id"], session_id, datetime.now(UTC) + self.SESSION_TTL)
+        return self.signer.dumps({"sid": str(session_id), "uid": claims["uid"], "id": user["id"],
+                                  "email": email, "name": user["display_name"], "role": user["role"]})
 
     def current(self, request: Request, required: bool=True) -> Identity | None:
         token = request.cookies.get(self.COOKIE)
@@ -48,7 +55,23 @@ class AuthService:
             return None
         try:
             data = self.signer.loads(token, max_age=7 * 24 * 3600)
-            return Identity(data["id"], data["uid"], data["email"], data.get("name", ""), data["role"])
-        except (BadSignature, SignatureExpired, KeyError) as exc:
+            session_id = UUID(data["sid"])
+            user_id = int(data["id"])
+            user = self.db.session_user(session_id, user_id)
+            if not user:
+                if required: raise HTTPException(401, "Session expired; sign in again")
+                return None
+            return Identity(user["id"], user["firebase_uid"], user["email"], user["display_name"], user["role"])
+        except (BadSignature, SignatureExpired, KeyError, ValueError, TypeError) as exc:
             if required: raise HTTPException(401, "Session expired; sign in again") from exc
             return None
+
+    def logout(self, request: Request) -> None:
+        token = request.cookies.get(self.COOKIE)
+        if not token:
+            return
+        try:
+            data = self.signer.loads(token, max_age=7 * 24 * 3600)
+            self.db.revoke_session(UUID(data["sid"]), int(data["id"]))
+        except (BadSignature, SignatureExpired, KeyError, ValueError, TypeError):
+            return

@@ -25,13 +25,19 @@ class ToolCard:
     href: str
 
 
-app = FastAPI(title="TESDA Academic Tools", version="0.1.0")
+SAAS_MODE = os.getenv("TESDA_DEPLOYMENT_MODE", "local").lower() == "saas"
+app = FastAPI(
+    title="TESDA Academic Tools", version="0.1.0",
+    openapi_url=None if SAAS_MODE else "/openapi.json",
+    docs_url=None if SAAS_MODE else "/docs",
+    redoc_url=None if SAAS_MODE else "/redoc",
+)
 app.mount("/static", StaticFiles(directory=LAUNCHER_ROOT / "static"), name="static")
 templates = Jinja2Templates(directory=LAUNCHER_ROOT / "templates")
 
 tools: list[ToolCard] = []
 
-if os.getenv("TESDA_DEPLOYMENT_MODE", "local").lower() == "saas":
+if SAAS_MODE:
     from saas.router import install_saas
 
     install_saas(app)
@@ -43,7 +49,7 @@ def register_tool(card: ToolCard, router) -> None:
     tools.append(card)
 
 
-if os.getenv("TESDA_DEPLOYMENT_MODE", "local").lower() != "saas":
+if not SAAS_MODE:
     register_tool(
         ToolCard("module-builder", "Module Builder", "Create course modules from a syllabus.", "/module-builder"),
         module_builder_router,
@@ -52,7 +58,7 @@ if os.getenv("TESDA_DEPLOYMENT_MODE", "local").lower() != "saas":
 CBLM_PACKAGE_ROOT = REPOSITORY_ROOT / "CBLM_builder(non-quali)"
 if not CBLM_PACKAGE_ROOT.exists():
     CBLM_PACKAGE_ROOT = Path("/cblm")
-if CBLM_PACKAGE_ROOT.exists() and os.getenv("TESDA_DEPLOYMENT_MODE", "local").lower() != "saas":
+if CBLM_PACKAGE_ROOT.exists() and not SAAS_MODE:
     sys.path.insert(0, str(CBLM_PACKAGE_ROOT))
     from cblm_app.router import create_router as create_cblm_router
 

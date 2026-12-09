@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "tesda-module-builder"
 version = "0.1.0"
@@ -23,6 +27,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.3,<9", "pytest-asyncio>=0.24,<1"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+exclude = ["app.tests*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

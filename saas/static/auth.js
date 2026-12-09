@@ -1,5 +1,5 @@
-import {initializeApp} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js';
-import {getAuth,signInWithEmailAndPassword,createUserWithEmailAndPassword,sendEmailVerification} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js';
+import {initializeApp} from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
+import {getAuth,signInWithEmailAndPassword,createUserWithEmailAndPassword,sendEmailVerification} from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 
 const form=document.querySelector('#login-form');
 const error=document.querySelector('#auth-error');

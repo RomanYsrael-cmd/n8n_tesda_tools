@@ -8,6 +8,8 @@ from .config import SaaSConfig
 
 
 def send_completed(cfg: SaaSConfig, recipient: str, filename: str, job_url: str, success: bool=True) -> None:
+    if not cfg.smtp_host or not cfg.smtp_username or not cfg.smtp_password or not cfg.from_email:
+        return
     message = EmailMessage()
     message["From"], message["To"] = cfg.from_email, recipient
     message["Subject"] = ("Your TESDA files are ready" if success else "Your TESDA build needs attention")
