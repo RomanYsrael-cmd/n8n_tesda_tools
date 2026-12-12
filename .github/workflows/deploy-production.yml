@@ -13,6 +13,15 @@ on:
           - DEPLOY TESDA ACADEMIC TOOLS
           - VERIFY TESDA ACADEMIC TOOLS
           - ROLLBACK TESDA ACADEMIC TOOLS
+      runner_selection:
+        description: Registered preference or an authorized fallback
+        required: true
+        type: choice
+        default: registered
+        options:
+          - registered
+          - github-hosted
+          - self-hosted
 
 permissions:
   contents: read
@@ -33,13 +42,17 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.confirmation != 'CANCEL'
-    uses: RomanYsrael-cmd/roman-infrastructure/.github/workflows/deploy-application.yml@e386312fdccd56670c029a6ff3066e6d03c932dd
+    uses: RomanYsrael-cmd/roman-infrastructure/.github/workflows/deploy-application.yml@add23333109352466aa882afa641bd7626e3fb6c
     with:
       app_id: tesda-tools
       operation: ${{ inputs.confirmation == 'DEPLOY TESDA ACADEMIC TOOLS' && 'deploy-stack' || inputs.confirmation == 'ROLLBACK TESDA ACADEMIC TOOLS' && 'rollback-stack' || 'verify-stack' }}
       confirmation: ${{ inputs.confirmation }}
-      platform_ref: e386312fdccd56670c029a6ff3066e6d03c932dd
+      runner_selection: ${{ inputs.runner_selection }}
+      platform_ref: add23333109352466aa882afa641bd7626e3fb6c
       release_mode: manual
+      tailscale_oauth_client_id: ${{ vars.ROMAN_TAILSCALE_OIDC_CLIENT_ID }}
+      tailscale_audience: ${{ vars.ROMAN_TAILSCALE_OIDC_AUDIENCE }}
     secrets:
       ROMAN_PLATFORM_SSH_PRIVATE_KEY: ${{ secrets.ROMAN_PLATFORM_SSH_PRIVATE_KEY }}
+      ROMAN_PLATFORM_HOSTED_SSH_PRIVATE_KEY: ${{ secrets.ROMAN_PLATFORM_HOSTED_SSH_PRIVATE_KEY }}
       ROMAN_PLATFORM_SSH_KNOWN_HOSTS: ${{ secrets.ROMAN_PLATFORM_SSH_KNOWN_HOSTS }}
