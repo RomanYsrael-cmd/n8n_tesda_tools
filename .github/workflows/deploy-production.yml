@@ -42,13 +42,13 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.confirmation != 'CANCEL'
-    uses: RomanYsrael-cmd/roman-infrastructure/.github/workflows/deploy-application.yml@add23333109352466aa882afa641bd7626e3fb6c
+    uses: RomanYsrael-cmd/roman-infrastructure/.github/workflows/deploy-application.yml@6abd334153f129cf537c6b1b8d0e13e3baf89e8f
     with:
       app_id: tesda-tools
       operation: ${{ inputs.confirmation == 'DEPLOY TESDA ACADEMIC TOOLS' && 'deploy-stack' || inputs.confirmation == 'ROLLBACK TESDA ACADEMIC TOOLS' && 'rollback-stack' || 'verify-stack' }}
       confirmation: ${{ inputs.confirmation }}
       runner_selection: ${{ inputs.runner_selection }}
-      platform_ref: add23333109352466aa882afa641bd7626e3fb6c
+      platform_ref: 6abd334153f129cf537c6b1b8d0e13e3baf89e8f
       release_mode: manual
       tailscale_oauth_client_id: ${{ vars.ROMAN_TAILSCALE_OIDC_CLIENT_ID }}
       tailscale_audience: ${{ vars.ROMAN_TAILSCALE_OIDC_AUDIENCE }}
